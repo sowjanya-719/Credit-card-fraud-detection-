@@ -1,0 +1,439 @@
+import React, { useMemo, useState } from "react";
+import { motion } from "framer-motion";
+import Papa from "papaparse";
+import {
+  LineChart,
+  Line,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  ResponsiveContainer,
+} from "recharts";
+import { Upload, Play, Database, ShieldAlert, CheckCircle2, Bug, RotateCw, Info } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
+
+// -----------------------------
+// Types
+// -----------------------------
+
+type Row = Record<string, string | number | boolean | null>;
+
+type BatchResponse = {
+  predictions: (0 | 1)[]; // 0 = genuine, 1 = fraud
+  scores?: number[]; // optional probability/confidence (0..1)
+};
+
+// -----------------------------
+// Helpers
+// -----------------------------
+
+function simulatePredictions(rows: Row[]): BatchResponse {
+  // Fake but sensible simulation: ~0.5-1.5% fraud rate, higher score for frauds
+  const predictions: (0 | 1)[] = [];
+  const scores: number[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const isFraud = Math.random() < 0.012; // ~1.2%
+    const score = isFraud ? 0.7 + Math.random() * 0.3 : Math.random() * 0.5;
+    predictions.push(isFraud ? 1 : 0);
+    scores.push(Number(score.toFixed(3)));
+  }
+  return { predictions, scores };
+}
+
+function computeMetrics(preds: (0 | 1)[], truth?: (0 | 1)[]) {
+  // If ground truth exists (column named "Class" or "label"), compute metrics; else only counts
+  const total = preds.length;
+  const fraud = preds.filter((x) => x === 1).length;
+  const genuine = total - fraud;
+
+  if (!truth || truth.length !== preds.length) {
+    return { total, fraud, genuine };
+  }
+
+  let tp = 0, tn = 0, fp = 0, fn = 0;
+  for (let i = 0; i < preds.length; i++) {
+    const p = preds[i];
+    const t = truth[i];
+    if (p === 1 && t === 1) tp++;
+    else if (p === 0 && t === 0) tn++;
+    else if (p === 1 && t === 0) fp++;
+    else if (p === 0 && t === 1) fn++;
+  }
+  const precision = tp + fp === 0 ? 0 : tp / (tp + fp);
+  const recall = tp + fn === 0 ? 0 : tp / (tp + fn);
+  const f1 = precision + recall === 0 ? 0 : (2 * precision * recall) / (precision + recall);
+  const accuracy = (tp + tn) / (tp + tn + fp + fn || 1);
+  return { total, fraud, genuine, tp, tn, fp, fn, precision, recall, f1, accuracy };
+}
+
+function detectLabelColumn(rows: Row[]): { key?: string; values?: (0 | 1)[] } {
+  const candidates = ["Class", "class", "Label", "label", "is_fraud", "fraud"];
+  if (rows.length === 0) return {};
+  const keys = Object.keys(rows[0]);
+  const found = keys.find((k) => candidates.includes(k));
+  if (!found) return {};
+  const values = rows.map((r) => (Number(r[found as keyof Row]) ? 1 : 0)) as (0 | 1)[];
+  return { key: found, values };
+}
+
+function toCsv(rows: Row[]): string {
+  return Papa.unparse(rows);
+}
+
+// -----------------------------
+// Main component
+// -----------------------------
+
+export default function FraudDetectorApp() {
+  const [apiBase, setApiBase] = useState<string>("/api");
+  const [demoMode, setDemoMode] = useState<boolean>(true);
+  const [rows, setRows] = useState<Row[]>([]);
+  const [header, setHeader] = useState<string[]>([]);
+  const [preds, setPreds] = useState<(0 | 1)[] | null>(null);
+  const [scores, setScores] = useState<number[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [jsonInput, setJsonInput] = useState<string>(
+    JSON.stringify(
+      {
+        Time: 10000,
+        Amount: 150.75,
+        V1: -1.23,
+        V2: 0.45,
+        V3: 0.12,
+      },
+      null,
+      2
+    )
+  );
+  const [singleResult, setSingleResult] = useState<{ prediction: 0 | 1; score?: number } | null>(null);
+
+  const labelInfo = useMemo(() => detectLabelColumn(rows), [rows]);
+  const metrics = useMemo(
+    () => (preds ? computeMetrics(preds, labelInfo.values) : null),
+    [preds, labelInfo.values]
+  );
+
+  const fraudTrendData = useMemo(() => {
+    if (!preds) return [] as { idx: number; flagged: number }[];
+    return preds.map((p, i) => ({ idx: i + 1, flagged: p }));
+  }, [preds]);
+
+  const onFile = (file: File) => {
+    setLoading(true);
+    setMessage(null);
+    Papa.parse<Row>(file, {
+      header: true,
+      dynamicTyping: true,
+      skipEmptyLines: true,
+      complete: (results) => {
+        const data = (results.data as Row[]).filter((r) => Object.keys(r).length > 0);
+        setRows(data);
+        setHeader(results.meta.fields || []);
+        setPreds(null);
+        setScores(null);
+        setLoading(false);
+      },
+      error: (err) => {
+        setLoading(false);
+        setMessage(`CSV parse error: ${err.message}`);
+      },
+    });
+  };
+
+  const predictBatch = async () => {
+    if (rows.length === 0) {
+      setMessage("Please upload a CSV first.");
+      return;
+    }
+    setLoading(true);
+    setMessage(null);
+    try {
+      let response: BatchResponse;
+      if (demoMode) {
+        response = simulatePredictions(rows);
+      } else {
+        const res = await fetch(`${apiBase}/predict-batch`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rows }),
+        });
+        if (!res.ok) throw new Error(`API ${res.status}`);
+        response = await res.json();
+      }
+      setPreds(response.predictions);
+      setScores(response.scores || null);
+    } catch (e: any) {
+      setMessage(e.message || "Prediction failed");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const predictSingle = async () => {
+    setLoading(true);
+    setMessage(null);
+    try {
+      const sample = JSON.parse(jsonInput);
+      let prediction: 0 | 1 = 0;
+      let score: number | undefined = undefined;
+      if (demoMode) {
+        const sim = simulatePredictions([sample]);
+        prediction = sim.predictions[0];
+        score = sim.scores?.[0];
+      } else {
+        const res = await fetch(`${apiBase}/predict`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ row: sample }),
+        });
+        if (!res.ok) throw new Error(`API ${res.status}`);
+        const j = await res.json();
+        prediction = j.prediction;
+        score = j.score;
+      }
+      setSingleResult({ prediction, score });
+    } catch (e: any) {
+      setMessage(e.message || "Prediction failed");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const downloadWithPreds = () => {
+    if (!preds || rows.length === 0) return;
+    const augmented = rows.map((r, i) => ({ ...r, predicted_fraud: preds[i], score: scores?.[i] ?? "" }));
+    const csv = toCsv(augmented);
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "predictions.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="min-h-screen w-full bg-gradient-to-b from-slate-50 to-white p-4 sm:p-8">
+      <div className="mx-auto max-w-7xl">
+        <header className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <h1 className="text-3xl sm:text-4xl font-bold tracking-tight">Credit Card Fraud Detector</h1>
+            <p className="text-slate-600 mt-1">Upload transactions, run predictions, and export results. Works with a real API or Demo Mode.</p>
+          </div>
+
+          <div className="flex items-center gap-4">
+            <div className="flex items-center gap-2">
+              <Switch id="demo" checked={demoMode} onCheckedChange={setDemoMode} />
+              <Label htmlFor="demo" className="text-slate-700">Demo mode</Label>
+            </div>
+            <div className="hidden sm:block w-px h-6 bg-slate-200" />
+            <div className="flex items-center gap-2">
+              <Label htmlFor="api" className="text-slate-700">API base</Label>
+              <Input id="api" value={apiBase} onChange={(e) => setApiBase(e.target.value)} className="w-40" />
+            </div>
+          </div>
+        </header>
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          {/* Left column: Upload + Batch */}
+          <div className="lg:col-span-2 space-y-6">
+            <Card className="rounded-2xl shadow-sm">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2"><Upload className="h-5 w-5" /> Upload CSV</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="flex items-center gap-3">
+                  <Input type="file" accept=".csv" onChange={(e) => e.target.files && onFile(e.target.files[0])} />
+                  <Button variant="secondary" onClick={() => {
+                    // Download template
+                    const template = toCsv([
+                      { Time: 0, Amount: 100.5, V1: -0.32, V2: 1.2, V3: 0.05, Class: 0 },
+                      { Time: 10, Amount: 250.0, V1: 0.12, V2: -1.7, V3: 0.9, Class: 1 },
+                    ]);
+                    const blob = new Blob([template], { type: "text/csv;charset=utf-8;" });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement("a");
+                    a.href = url;
+                    a.download = "template.csv";
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  }}>Download template</Button>
+                </div>
+
+                {rows.length > 0 && (
+                  <div className="rounded-xl border border-slate-200 overflow-hidden">
+                    <div className="max-h-64 overflow-auto">
+                      <table className="min-w-full text-sm">
+                        <thead className="bg-slate-50 sticky top-0">
+                          <tr>
+                            {header.map((h) => (
+                              <th key={h} className="text-left font-semibold text-slate-700 px-3 py-2 border-b">{h}</th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {rows.slice(0, 100).map((r, i) => (
+                            <tr key={i} className="odd:bg-white even:bg-slate-50/50">
+                              {header.map((h) => (
+                                <td key={h} className="px-3 py-2 border-b text-slate-700">{String((r as any)[h] ?? "")}</td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {rows.length > 100 && (
+                      <div className="text-xs text-slate-500 px-3 py-2">Showing first 100 / {rows.length} rows</div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <Button onClick={predictBatch} disabled={loading || rows.length === 0}>
+                    <Play className="h-4 w-4 mr-2" /> Predict batch
+                  </Button>
+                  <Button variant="outline" onClick={downloadWithPreds} disabled={!preds}>
+                    <Database className="h-4 w-4 mr-2" /> Export predictions CSV
+                  </Button>
+                  <Button variant="ghost" onClick={() => { setRows([]); setPreds(null); setScores(null); setMessage(null); }}>
+                    <RotateCw className="h-4 w-4 mr-2" /> Reset
+                  </Button>
+                </div>
+
+                {message && (
+                  <div className="text-sm text-red-600 flex items-center gap-2"><Bug className="h-4 w-4" /> {message}</div>
+                )}
+
+                {preds && (
+                  <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2">
+                    <Card className="rounded-xl">
+                      <CardHeader>
+                        <CardTitle className="text-base">Summary</CardTitle>
+                      </CardHeader>
+                      <CardContent>
+                        <ul className="text-sm text-slate-700 space-y-1">
+                          <li>Total rows: <span className="font-semibold">{metrics?.total}</span></li>
+                          <li>Flagged fraud: <span className="font-semibold">{metrics?.fraud}</span></li>
+                          <li>Predicted genuine: <span className="font-semibold">{metrics?.genuine}</span></li>
+                          {typeof metrics?.accuracy === "number" && (
+                            <li>Accuracy (vs label): <span className="font-semibold">{(metrics!.accuracy * 100).toFixed(1)}%</span></li>
+                          )}
+                          {typeof metrics?.precision === "number" && (
+                            <li>Precision: <span className="font-semibold">{(metrics!.precision! * 100).toFixed(1)}%</span></li>
+                          )}
+                          {typeof metrics?.recall === "number" && (
+                            <li>Recall: <span className="font-semibold">{(metrics!.recall! * 100).toFixed(1)}%</span></li>
+                          )}
+                          {typeof metrics?.f1 === "number" && (
+                            <li>F1-score: <span className="font-semibold">{(metrics!.f1! * 100).toFixed(1)}%</span></li>
+                          )}
+                        </ul>
+                      </CardContent>
+                    </Card>
+
+                    <Card className="rounded-xl md:col-span-2">
+                      <CardHeader>
+                        <CardTitle className="text-base">Flagged transactions trend</CardTitle>
+                      </CardHeader>
+                      <CardContent>
+                        <div className="h-48">
+                          <ResponsiveContainer width="100%" height="100%">
+                            <LineChart data={fraudTrendData} margin={{ top: 10, right: 20, bottom: 0, left: 0 }}>
+                              <CartesianGrid strokeDasharray="3 3" />
+                              <XAxis dataKey="idx" tick={{ fontSize: 12 }} />
+                              <YAxis tick={{ fontSize: 12 }} allowDecimals={false} />
+                              <Tooltip />
+                              <Line type="monotone" dataKey="flagged" dot={false} />
+                            </LineChart>
+                          </ResponsiveContainer>
+                        </div>
+                      </CardContent>
+                    </Card>
+                  </motion.div>
+                )}
+              </CardContent>
+            </Card>
+
+            {/* How it works */}
+            <Card className="rounded-2xl">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2"><Info className="h-5 w-5" /> How to use</CardTitle>
+              </CardHeader>
+              <CardContent className="text-sm text-slate-700 space-y-2">
+                <ol className="list-decimal pl-5 space-y-2">
+                  <li>Keep your CSV header row (e.g., <code>Time,Amount,V1,V2,...,Class</code>). If you include a <code>Class</code> column (0/1), the app will compute metrics.</li>
+                  <li>Toggle <span className="font-medium">Demo mode</span> to simulate predictions, or turn it off and set your <span className="font-medium">API base</span> for real predictions.</li>
+                  <li>For batch, click <span className="font-medium">Predict batch</span>. You can then <span className="font-medium">Export predictions CSV</span>.</li>
+                  <li>Use the <span className="font-medium">Single Transaction</span> panel to test a JSON object.</li>
+                </ol>
+              </CardContent>
+            </Card>
+          </div>
+
+          {/* Right column: Single prediction */}
+          <div className="space-y-6">
+            <Card className="rounded-2xl shadow-sm">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2"><ShieldAlert className="h-5 w-5" /> Single Transaction</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <Label htmlFor="json" className="text-slate-700">Transaction JSON</Label>
+                <Textarea id="json" value={jsonInput} onChange={(e) => setJsonInput(e.target.value)} rows={10} className="font-mono text-xs" />
+                <div className="flex items-center gap-3">
+                  <Button onClick={predictSingle} disabled={loading}>
+                    <Play className="h-4 w-4 mr-2" /> Predict
+                  </Button>
+                  {singleResult && (
+                    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="flex items-center gap-2">
+                      {singleResult.prediction === 1 ? (
+                        <span className="inline-flex items-center gap-1 text-red-600 font-medium">
+                          <ShieldAlert className="h-4 w-4" /> Fraud
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-emerald-600 font-medium">
+                          <CheckCircle2 className="h-4 w-4" /> Genuine
+                        </span>
+                      )}
+                      {typeof singleResult.score === "number" && (
+                        <span className="text-slate-600">(score {Math.round(singleResult.score * 100)}%)</span>
+                      )}
+                    </motion.div>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+
+            {/* Quick API snippet */}
+            <Card className="rounded-2xl">
+              <CardHeader>
+                <CardTitle className="text-base">Expected API (backend)</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <pre className="bg-slate-50 p-3 rounded-lg text-xs overflow-auto">
+{`POST ${apiBase}/predict
+Body: { "row": { "Time": 10000, "Amount": 150.75, "V1": -1.23, ... } }
+Returns: { "prediction": 0 | 1, "score": 0.87 }
+
+POST ${apiBase}/predict-batch
+Body: { "rows": [ { ... }, { ... } ] }
+Returns: { "predictions": [0,1,...], "scores": [0.12,0.93,...] }`}
+                </pre>
+              </CardContent>
+            </Card>
+          </div>
+        </div>
+
+        <footer className="mt-8 text-center text-xs text-slate-500">
+          Built with React, Tailwind, shadcn/ui, Recharts, and Framer Motion.
+        </footer>
+      </div>
+    </div>
+  );
+}
